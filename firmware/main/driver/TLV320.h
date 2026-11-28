@@ -18,6 +18,7 @@
 #ifndef TLV320_DRIVER_H
 #define TLV320_DRIVER_H
 
+#include "sdkconfig.h"
 #include "driver/i2s_std.h"
 
 #include "InputGPIO.h"
@@ -39,6 +40,11 @@ namespace driver
 {
 
 using namespace ezdv::task;
+
+#if CONFIG_EZDV_RADE_VERIFY
+// Prints the radio input captured for the verification test ("PCM IDLE|SIGNAL").
+void DumpRadioPcm();
+#endif
 
 class TLV320 : public DVTask, public audio::AudioInput
 {
@@ -81,6 +87,9 @@ private:
     void setPage_(uint8_t page);
     void setConfigurationOption_(uint8_t page, uint8_t reg, uint8_t val);
     void setConfigurationOptionMultiple_(uint8_t page, uint8_t reg, uint8_t* val, uint8_t size);
+#if CONFIG_EZDV_RADE_VERIFY
+    void logRadioLevels_();
+#endif
     uint8_t getConfigurationOption_(uint8_t page, uint8_t reg, bool* readResult = nullptr);
 
     void setVolumeCommon_(uint8_t reg, int8_t vol);

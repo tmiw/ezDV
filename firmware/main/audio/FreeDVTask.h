@@ -80,6 +80,21 @@ private:
     bool selfTestTick_();
 #endif // CONFIG_EZDV_RADE_TX_SELF_TEST
 
+#if CONFIG_EZDV_RADE_VERIFY
+    enum { VERIFY_WAITING, VERIFY_TRANSMITTING, VERIFY_RECEIVING, VERIFY_DONE } verify_;
+    int64_t verifyStart_;
+    size_t verifySpeechPos_;     // samples of all.wav given to the transmitter
+    short* verifyModem_;         // loopback: the modem signal, in PSRAM
+    size_t verifyModemLen_;
+    size_t verifyModemPos_;      // loopback: samples of it given to the receiver
+    struct FIFO* verifyIn_;
+    struct FIFO* verifyOut_;
+    bool verifyHeardSignal_;
+    int64_t verifyLastSync_;
+
+    bool verifyTick_();
+#endif // CONFIG_EZDV_RADE_VERIFY
+
     void onSetFreeDVMode_(DVTask* origin, SetFreeDVModeMessage* message);
     void onSetPTTState_(DVTask* origin, FreeDVSetPTTStateMessage* message);
     void onRequestGetFreeDVMode_(DVTask* origin, RequestGetFreeDVModeMessage* message);

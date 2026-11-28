@@ -10,6 +10,7 @@ set(SOURCES
     "audio/Resampler.cpp"
     "audio/RadeReceiver.cpp"
     "audio/RadeTransmitter.cpp"
+    "audio/RadeVerify.cpp"
     "audio/VoiceKeyerMessage.cpp"
     "audio/VoiceKeyerTask.cpp"
     "audio/WAVFileReader.cpp"
@@ -161,6 +162,12 @@ endif()
 # 16 kHz mic audio to transmit into memory (see EZDV_RADE_TX_SELF_TEST).
 if(CONFIG_EZDV_RADE_TX_SELF_TEST)
     target_add_binary_data(${COMPONENT_LIB} "audio/rade_test_mic.s16" BINARY)
+endif()
+
+# radae's wav/all.wav (16 kHz mono) for the verification test (see
+# EZDV_RADE_VERIFY).
+if(CONFIG_EZDV_RADE_VERIFY)
+    target_add_binary_data(${COMPONENT_LIB} "audio/rade_verify_speech.s16" BINARY)
 endif()
 
 # Embedded HTTP server files

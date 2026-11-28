@@ -25,6 +25,9 @@
 #include "esp_timer.h"
 
 #include "RadeTransmitter.h"
+#if CONFIG_EZDV_RADE_VERIFY
+#include "RadeVerify.h"
+#endif // CONFIG_EZDV_RADE_VERIFY
 
 extern "C"
 {
@@ -176,6 +179,12 @@ void RadeTransmitter::process(struct FIFO* input, struct FIFO* output)
             {
                 ESP_LOGW(CURRENT_LOG_TAG, "the encoder isn't keeping up: 40 ms of speech dropped");
             }
+#if CONFIG_EZDV_RADE_VERIFY
+            else
+            {
+                RadeVerify::Record(RadeVerify::TX, features_, RADE_V2_FRAMES_PER_STEP);
+            }
+#endif // CONFIG_EZDV_RADE_VERIFY
         }
     }
     freeDVTaskStackUnused_ = uxTaskGetStackHighWaterMark(nullptr);

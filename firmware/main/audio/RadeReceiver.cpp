@@ -40,6 +40,10 @@ extern Q8Layer fargan_arrays_q8_layers[];
 extern const int fargan_arrays_q8_count;
 }
 
+#if CONFIG_EZDV_RADE_VERIFY
+#include "RadeVerify.h"
+#endif // CONFIG_EZDV_RADE_VERIFY
+
 #define CURRENT_LOG_TAG ("RadeReceiver")
 
 #define DEMOD_INPUT_SAMPLES (2400) /* 300 ms at 8 kHz */
@@ -357,6 +361,9 @@ void RadeReceiver::receiveTask_()
         t = esp_cpu_get_cycle_count() - t;
         decodeCycles += t;
         if (t > decodeWorst) decodeWorst = t;
+#if CONFIG_EZDV_RADE_VERIFY
+        RadeVerify::Record(RadeVerify::RX, features, RADE_V2_FRAMES_PER_STEP);
+#endif // CONFIG_EZDV_RADE_VERIFY
         for (int f = 0; f < RADE_V2_FRAMES_PER_STEP; f++)
         {
             if (xQueueSend(features_, &features[f * NB_TOTAL_FEATURES], 0) != pdTRUE && (dropped++ % 100) == 0)

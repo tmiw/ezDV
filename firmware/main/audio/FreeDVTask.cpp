@@ -19,6 +19,10 @@
 #include <cstring>
 
 #include "FreeDVTask.h"
+#if CONFIG_EZDV_RADE_VERIFY
+#include "RadeVerify.h"
+#include "driver/TLV320.h"
+#endif // CONFIG_EZDV_RADE_VERIFY
 
 #include "esp_dsp.h"
 #include "esp_heap_caps.h"
@@ -63,6 +67,18 @@ FreeDVTask::FreeDVTask()
     , selfTestMic_(nullptr)
     , selfTestOut_(nullptr)
 #endif // CONFIG_EZDV_RADE_TX_SELF_TEST
+#if CONFIG_EZDV_RADE_VERIFY
+    , verify_(VERIFY_WAITING)
+    , verifyStart_(0)
+    , verifySpeechPos_(0)
+    , verifyModem_(nullptr)
+    , verifyModemLen_(0)
+    , verifyModemPos_(0)
+    , verifyIn_(nullptr)
+    , verifyOut_(nullptr)
+    , verifyHeardSignal_(false)
+    , verifyLastSync_(0)
+#endif // CONFIG_EZDV_RADE_VERIFY
 {
     registerMessageHandler(this, &FreeDVTask::onSetFreeDVMode_);
     registerMessageHandler(this, &FreeDVTask::onSetPTTState_);
@@ -218,9 +234,183 @@ bool FreeDVTask::selfTestTick_()
 }
 #endif // CONFIG_EZDV_RADE_TX_SELF_TEST
 
+#if CONFIG_EZDV_RADE_VERIFY
+extern const uint8_t verifySpeechStart_[] asm("_binary_rade_verify_speech_s16_start");
+extern const uint8_t verifySpeechEnd_[] asm("_binary_rade_verify_speech_s16_end");
+
+#if CONFIG_EZDV_RADE_VERIFY_TX
+#define VERIFY_AFTER_BOOT_US (40 * 1000000LL)
+#elif CONFIG_EZDV_RADE_VERIFY_RX
+#define VERIFY_AFTER_BOOT_US (25 * 1000000LL)
+#else
+#define VERIFY_AFTER_BOOT_US (30 * 1000000LL)
+#endif
+#define VERIFY_FIFO_SAMPLES (3200)
+#define VERIFY_MODEM_SAMPLES(speechLen) ((speechLen) / 2 + RADIO_SAMPLE_RATE) /* 8 kHz, plus a second for the end-of-over */
+#define VERIFY_SILENCE_AFTER_SAMPLES (3 * RADIO_SAMPLE_RATE) /* loopback: silence received after the signal */
+#define VERIFY_SYNC_LOST_US (3 * 1000000LL)  /* receiving board: the signal has gone once out of sync this long */
+#define VERIFY_RX_TIMEOUT_US (300 * 1000000LL)
+
+// See EZDV_RADE_VERIFY. Has every tick.
+bool FreeDVTask::verifyTick_()
+{
+    const short* speech = (const short*)verifySpeechStart_;
+    size_t speechLen = (verifySpeechEnd_ - verifySpeechStart_) / sizeof(short);
+    int64_t now = esp_timer_get_time();
+
+    if (verify_ == VERIFY_WAITING)
+    {
+        if (now < VERIFY_AFTER_BOOT_US)
+        {
+            return true;
+        }
+        stopRade_();
+        models_ = rade_models_load();
+        if (models_ == nullptr)
+        {
+            ESP_LOGE(CURRENT_LOG_TAG, "verify: could not load RADE V2's weights from the models partition");
+            printf("VERIFY FAILED no models\n");
+            verify_ = VERIFY_DONE;
+            return true;
+        }
+        verifyStart_ = now;
+#if CONFIG_EZDV_RADE_VERIFY_RX
+        ESP_LOGI(CURRENT_LOG_TAG, "verify: receiving from the radio jack");
+        radeRx_ = new RadeReceiver();
+        assert(radeRx_ != nullptr);
+        RadeVerify::Start(RadeVerify::RX);
+        verify_ = VERIFY_RECEIVING;
+#else
+#if CONFIG_EZDV_RADE_VERIFY_TX
+        ESP_LOGI(CURRENT_LOG_TAG, "verify: transmitting %.1f s of all.wav out of the radio jack", speechLen / (float)USER_SAMPLE_RATE);
+#else
+        ESP_LOGI(CURRENT_LOG_TAG, "verify: transmitting %.1f s of all.wav into memory", speechLen / (float)USER_SAMPLE_RATE);
+#endif // CONFIG_EZDV_RADE_VERIFY_TX
+        radeTx_ = new RadeTransmitter();
+        assert(radeTx_ != nullptr);
+        verifyIn_ = codec2_fifo_create(VERIFY_FIFO_SAMPLES);
+        assert(verifyIn_ != nullptr);
+#if CONFIG_EZDV_RADE_VERIFY_LOOPBACK
+        verifyModem_ = (short*)heap_caps_malloc(VERIFY_MODEM_SAMPLES(speechLen) * sizeof(short), MALLOC_CAP_SPIRAM);
+        verifyOut_ = codec2_fifo_create(VERIFY_FIFO_SAMPLES);
+        assert(verifyModem_ != nullptr && verifyOut_ != nullptr);
+#endif // CONFIG_EZDV_RADE_VERIFY_LOOPBACK
+        RadeVerify::Start(RadeVerify::TX);
+        verify_ = VERIFY_TRANSMITTING;
+#endif // CONFIG_EZDV_RADE_VERIFY_RX
+        ESP_LOGI(CURRENT_LOG_TAG, "verify: PSRAM free %d, internal RAM free %d", (int)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    }
+
+    if (verify_ == VERIFY_TRANSMITTING)
+    {
+        // all.wav at real time, as from the mic.
+        size_t due = (now - verifyStart_) * USER_SAMPLE_RATE / 1000000;
+        while (verifySpeechPos_ < due && verifySpeechPos_ + USER_SAMPLES_PER_LOOP <= speechLen && codec2_fifo_free(verifyIn_) >= USER_SAMPLES_PER_LOOP)
+        {
+            codec2_fifo_write(verifyIn_, (short*)&speech[verifySpeechPos_], USER_SAMPLES_PER_LOOP);
+            verifySpeechPos_ += USER_SAMPLES_PER_LOOP;
+        }
+        if (verifySpeechPos_ + USER_SAMPLES_PER_LOOP > speechLen)
+        {
+            radeTx_->finish();
+        }
+#if CONFIG_EZDV_RADE_VERIFY_LOOPBACK
+        radeTx_->process(verifyIn_, verifyOut_);
+        int n = codec2_fifo_used(verifyOut_);
+        if (n > 0 && verifyModemLen_ + n <= VERIFY_MODEM_SAMPLES(speechLen))
+        {
+            codec2_fifo_read(verifyOut_, &verifyModem_[verifyModemLen_], n);
+            verifyModemLen_ += n;
+        }
+#else
+        // Out of the radio jack. The radio isn't keyed: nothing is told
+        // about this transmission.
+        radeTx_->process(verifyIn_, getAudioOutput(audio::AudioInput::ChannelLabel::RADIO_CHANNEL));
+#endif // CONFIG_EZDV_RADE_VERIFY_LOOPBACK
+
+        if (radeTx_->done())
+        {
+            ESP_LOGI(CURRENT_LOG_TAG, "verify: transmitted in %.1f s", (now - verifyStart_) / 1e6);
+            delete radeTx_;
+            radeTx_ = nullptr;
+            codec2_fifo_destroy(verifyIn_);
+            verifyIn_ = nullptr;
+#if CONFIG_EZDV_RADE_VERIFY_LOOPBACK
+            codec2_fifo_destroy(verifyOut_);
+            verifyIn_ = codec2_fifo_create(VERIFY_FIFO_SAMPLES);
+            assert(verifyIn_ != nullptr);
+            ESP_LOGI(CURRENT_LOG_TAG, "verify: receiving %.1f s of modem signal from memory", verifyModemLen_ / (float)RADIO_SAMPLE_RATE);
+            radeRx_ = new RadeReceiver();
+            assert(radeRx_ != nullptr);
+            RadeVerify::Start(RadeVerify::RX);
+            verifyStart_ = esp_timer_get_time();
+            verify_ = VERIFY_RECEIVING;
+#else
+            RadeVerify::Dump(RadeVerify::TX);
+            printf("VERIFY DONE\n");
+            verify_ = VERIFY_DONE;
+#endif // CONFIG_EZDV_RADE_VERIFY_LOOPBACK
+        }
+        return true;
+    }
+
+    if (verify_ == VERIFY_RECEIVING)
+    {
+        struct FIFO* speechOut = getAudioOutput(audio::AudioInput::ChannelLabel::USER_CHANNEL);
+#if CONFIG_EZDV_RADE_VERIFY_LOOPBACK
+        // The modem signal at real time, then some silence.
+        size_t due = (now - verifyStart_) * RADIO_SAMPLE_RATE / 1000000;
+        short chunk[RADIO_SAMPLES_PER_LOOP];
+        while (verifyModemPos_ + RADIO_SAMPLES_PER_LOOP <= due && codec2_fifo_free(verifyIn_) >= RADIO_SAMPLES_PER_LOOP)
+        {
+            for (int i = 0; i < RADIO_SAMPLES_PER_LOOP; i++, verifyModemPos_++)
+            {
+                chunk[i] = verifyModemPos_ < verifyModemLen_ ? verifyModem_[verifyModemPos_] : 0;
+            }
+            codec2_fifo_write(verifyIn_, chunk, RADIO_SAMPLES_PER_LOOP);
+        }
+        radeRx_->process(verifyIn_, speechOut);
+        bool finished = verifyModemPos_ >= verifyModemLen_ + VERIFY_SILENCE_AFTER_SAMPLES;
+#else
+        radeRx_->process(getAudioInput(audio::AudioInput::ChannelLabel::RADIO_CHANNEL), speechOut);
+        if (radeRx_->isSynced())
+        {
+            if (!verifyHeardSignal_)
+            {
+                ESP_LOGI(CURRENT_LOG_TAG, "verify: in sync after %.1f s", (now - verifyStart_) / 1e6);
+            }
+            verifyHeardSignal_ = true;
+            verifyLastSync_ = now;
+        }
+        bool finished = (verifyHeardSignal_ && now - verifyLastSync_ > VERIFY_SYNC_LOST_US) || now - verifyStart_ > VERIFY_RX_TIMEOUT_US
+            || RadeVerify::NumFrames(RadeVerify::RX) >= 6000;
+#endif // CONFIG_EZDV_RADE_VERIFY_LOOPBACK
+
+        if (finished)
+        {
+            delete radeRx_;
+            radeRx_ = nullptr;
+#if CONFIG_EZDV_RADE_VERIFY_LOOPBACK
+            RadeVerify::Dump(RadeVerify::TX);
+#endif // CONFIG_EZDV_RADE_VERIFY_LOOPBACK
+            RadeVerify::Dump(RadeVerify::RX);
+            driver::DumpRadioPcm();
+            printf("VERIFY DONE\n");
+            verify_ = VERIFY_DONE;
+        }
+    }
+    return true;
+}
+#endif // CONFIG_EZDV_RADE_VERIFY
+
 void FreeDVTask::onTaskTick_()
 {
     if (!isActive_) return;
+
+#if CONFIG_EZDV_RADE_VERIFY
+    if (verifyTick_()) return;
+#endif // CONFIG_EZDV_RADE_VERIFY
 
 #if CONFIG_EZDV_RADE_TX_SELF_TEST
     if (selfTestTick_()) return;
@@ -305,6 +495,10 @@ void FreeDVTask::onSetFreeDVMode_(DVTask* origin, SetFreeDVModeMessage* message)
 {
     ESP_LOGI(CURRENT_LOG_TAG, "Setting FreeDV mode to %d", (int)message->mode);
     currentMode_ = (int)message->mode;
+#if CONFIG_EZDV_RADE_VERIFY
+    // The verification test runs RADE V2 itself.
+    return;
+#endif // CONFIG_EZDV_RADE_VERIFY
 
     stopRade_();
     if (message->mode == FreeDVMode::RADE_V2)
@@ -316,6 +510,15 @@ void FreeDVTask::onSetFreeDVMode_(DVTask* origin, SetFreeDVModeMessage* message)
 void FreeDVTask::onSetPTTState_(DVTask* origin, FreeDVSetPTTStateMessage* message)
 {
     ESP_LOGI(CURRENT_LOG_TAG, "Setting FreeDV transmit state to %d", (int)message->pttState);
+#if CONFIG_EZDV_RADE_VERIFY
+    // Not during the verification test.
+    if (!message->pttState)
+    {
+        TransmitCompleteMessage complete;
+        publish(&complete);
+    }
+    return;
+#endif // CONFIG_EZDV_RADE_VERIFY
 
     if (isTransmitting_ && !message->pttState)
     {

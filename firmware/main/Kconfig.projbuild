@@ -74,6 +74,46 @@ config EZDV_RADE_TX_SELF_TEST
         RADE V2 recording. Checks transmit and the switches between
         receiving and transmitting without a radio.
 
+config EZDV_RADE_VERIFY
+    bool "RADE V2 integration verification test"
+    default n
+    depends on !EZDV_RADE_TEST_SIGNAL
+    help
+        Runs one part of radae's RADE integration verification procedure
+        (doc/verification) on radae's wav/all.wav, built into the firmware,
+        recording the features at the encoder's input and the decoder's
+        output and then printing them to the console for loss.py. Wi-Fi
+        isn't started and the radio is never keyed. For testing only.
+
+choice EZDV_RADE_VERIFY_ROLE
+    prompt "Verification test"
+    depends on EZDV_RADE_VERIFY
+    default EZDV_RADE_VERIFY_LOOPBACK
+
+config EZDV_RADE_VERIFY_LOOPBACK
+    bool "Software loopback (level 1)"
+    help
+        30 seconds after start, transmits all.wav into memory, then
+        receives that signal.
+
+config EZDV_RADE_VERIFY_TX
+    bool "Over the audio cable, transmitting board (level 2)"
+    help
+        40 seconds after start, transmits all.wav out of the radio jack.
+
+config EZDV_RADE_VERIFY_RX
+    bool "Over the audio cable, receiving board (level 2)"
+    help
+        From 25 seconds after start, receives from the radio jack until
+        a signal has come and gone.
+
+endchoice
+
+config EZDV_RADE_VERIFY_RADIO_DAC_VOLUME
+    int "Radio jack output volume during the test (TLV320 DAC steps of 0.5 dB, 1000 = saved setting)"
+    depends on EZDV_RADE_VERIFY
+    default 1000
+
 config EZDV_DUMP_TIMERS
     bool "Print timers"
     default n

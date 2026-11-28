@@ -16,9 +16,12 @@
  */
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
 
@@ -47,6 +50,44 @@
 #define RADIO_RESAMPLER_CUTOFF_HZ (3700)
 #define RADIO_RESAMPLER_TAPS (64)
 
+
+
+#if CONFIG_EZDV_RADE_VERIFY
+namespace
+{
+// Radio channel levels for the verification build, logged every second.
+struct LevelStats
+{
+    double sumSq = 0;
+    int peak = 0, clipped = 0, n = 0;
+    void add(const short* x, int count, int stride)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            int v = x[i * stride];
+            int a = v < 0 ? -v : v;
+            sumSq += (double)v * v;
+            if (a > peak) peak = a;
+            if (a >= 32000) clipped++;
+        }
+        n += count;
+    }
+    float rmsDb() const { return n ? 10 * log10f((float)(sumSq / n) / (32768.0f * 32768.0f) + 1e-12f) : -120; }
+    float peakDb() const { return 20 * log10f(peak / 32768.0f + 1e-6f); }
+};
+LevelStats AdcStats_, DacStats_;
+int64_t LevelStart_ = 0;
+
+// Raw radio input (16 kHz) while the line is idle and while a signal is
+// expected, for looking at the noise.
+#define PCM_SECONDS (4)
+#define PCM_SAMPLES (PCM_SECONDS * SAMPLE_RATE)
+const int64_t PcmStartUs_[2] = { 20000000, 45000000 };
+const char* PcmNames_[2] = { "IDLE", "SIGNAL" };
+short* Pcm_[2] = { nullptr, nullptr };
+int PcmLen_[2] = { 0, 0 };
+}
+#endif
 
 namespace ezdv
 {
@@ -153,6 +194,9 @@ void TLV320::onTaskSleep_()
 void TLV320::onTaskTick_()
 {
     if (i2sRxDevice_ == nullptr || i2sTxDevice_ == nullptr) return;
+#if CONFIG_EZDV_RADE_VERIFY
+    logRadioLevels_();
+#endif
 
     short* tempData = tempData_;
     memset(tempData_, 0, sizeof(tempData_));
@@ -177,6 +221,22 @@ void TLV320::onTaskTick_()
     {
         channelData[index] = tempData[2*index + 1];
     }
+#if CONFIG_EZDV_RADE_VERIFY
+    AdcStats_.add(channelData, numRead, 1);
+    for (int w = 0; w < 2; w++)
+    {
+        int64_t now = esp_timer_get_time();
+        if (now < PcmStartUs_[w] || PcmLen_[w] >= PCM_SAMPLES) continue;
+        if (Pcm_[w] == nullptr)
+        {
+            Pcm_[w] = (short*)heap_caps_malloc(PCM_SAMPLES * sizeof(short), MALLOC_CAP_SPIRAM);
+            if (Pcm_[w] == nullptr) { PcmLen_[w] = PCM_SAMPLES; continue; }
+        }
+        int n = std::min(numRead, PCM_SAMPLES - PcmLen_[w]);
+        memcpy(&Pcm_[w][PcmLen_[w]], channelData, n * sizeof(short));
+        PcmLen_[w] += n;
+    }
+#endif
     int numRadio = radioIn_.process(channelData, numRead, radioData);
     if (rightChannelFifo != nullptr) codec2_fifo_write(rightChannelFifo, radioData, numRadio);
 
@@ -211,10 +271,62 @@ void TLV320::onTaskTick_()
             tempData[2*index + 1] = channelData[index];
         }
         
+#if CONFIG_EZDV_RADE_VERIFY
+        DacStats_.add(&tempData[1], I2S_NUM_SAMPLES_PER_INTERVAL, 2);
+#endif
         size_t bytesWritten = 0;
         ESP_ERROR_CHECK(i2s_channel_write(i2sTxDevice_, tempData, sizeof(tempData_), &bytesWritten, portMAX_DELAY));
     }
 }
+
+#if CONFIG_EZDV_RADE_VERIFY
+void TLV320::logRadioLevels_()
+{
+    int64_t now = esp_timer_get_time();
+    if (LevelStart_ == 0) LevelStart_ = now;
+    if (now - LevelStart_ < 1000000) return;
+    LevelStart_ = now;
+
+    // Right (radio) channel AGC gain applied, 0.5 dB steps (page 0, register 101).
+    int8_t agc = (int8_t)getConfigurationOption_(0, 101);
+    ESP_LOGI(CURRENT_LOG_TAG, "levels: radio ADC rms %.1f dBFS peak %.1f dBFS clipped %d, AGC gain %.1f dB; radio DAC rms %.1f dBFS peak %.1f dBFS clipped %d",
+        AdcStats_.rmsDb(), AdcStats_.peakDb(), AdcStats_.clipped, agc / 2.0f,
+        DacStats_.rmsDb(), DacStats_.peakDb(), DacStats_.clipped);
+    AdcStats_ = LevelStats();
+    DacStats_ = LevelStats();
+}
+#endif
+
+#if CONFIG_EZDV_RADE_VERIFY
+void DumpRadioPcm()
+{
+    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (int w = 0; w < 2; w++)
+    {
+        if (Pcm_[w] == nullptr) continue;
+        const uint8_t* d = (const uint8_t*)Pcm_[w];
+        size_t len = PcmLen_[w] * sizeof(short);
+        char line[4 * 192 / 3 + 1];
+        for (size_t off = 0; off < len; off += 192)
+        {
+            size_t n = std::min(len - off, (size_t)192), o = 0;
+            for (size_t i = 0; i < n; i += 3)
+            {
+                uint32_t v = d[off + i] << 16 | (i + 1 < n ? d[off + i + 1] << 8 : 0) | (i + 2 < n ? d[off + i + 2] : 0);
+                line[o++] = tab[v >> 18 & 63];
+                line[o++] = tab[v >> 12 & 63];
+                line[o++] = i + 1 < n ? tab[v >> 6 & 63] : '=';
+                line[o++] = i + 2 < n ? tab[v & 63] : '=';
+            }
+            line[o] = 0;
+            printf("PCM %s %s\n", PcmNames_[w], line);
+            if ((off / 192) % 64 == 63) vTaskDelay(1);
+        }
+        printf("PCM %s END %d\n", PcmNames_[w], PcmLen_[w]);
+    }
+    fflush(stdout);
+}
+#endif
 
 void TLV320::setVolumeCommon_(uint8_t reg, int8_t vol)
 {
@@ -229,7 +341,12 @@ void TLV320::onLeftChannelVolume_(DVTask* origin, storage::LeftChannelVolumeMess
 
 void TLV320::onRightChannelVolume_(DVTask* origin, storage::RightChannelVolumeMessage* message)
 {
+#if defined(CONFIG_EZDV_RADE_VERIFY_RADIO_DAC_VOLUME) && CONFIG_EZDV_RADE_VERIFY_RADIO_DAC_VOLUME != 1000
+    ESP_LOGI(CURRENT_LOG_TAG, "verify: radio output volume %d instead of the saved %d", CONFIG_EZDV_RADE_VERIFY_RADIO_DAC_VOLUME, message->volume);
+    setVolumeCommon_(66, CONFIG_EZDV_RADE_VERIFY_RADIO_DAC_VOLUME);
+#else
     setVolumeCommon_(66, message->volume);
+#endif
 }
 
 void TLV320::setPage_(uint8_t page)

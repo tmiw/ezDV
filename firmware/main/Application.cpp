@@ -421,12 +421,16 @@ void App::onTaskStart_()
             assert(uiTask_ != nullptr);
             start(uiTask_, pdMS_TO_TICKS(1000));
         
-            // Start Wi-Fi
+#if !CONFIG_EZDV_RADE_VERIFY
+            // Start Wi-Fi (not for the verification test: the radio jack
+            // has to be ezDV's radio, and nothing may be keyed over the
+            // network).
             networkTask_ = new network::NetworkTask(freedvTask_, tlv320Device_, audioMixer_, voiceKeyerTask_);
             assert(networkTask_ != nullptr);
             
             networkTask_->setWiFiOverride(wifiOverrideEnabled_);
             start(networkTask_, pdMS_TO_TICKS(5000));
+#endif // !CONFIG_EZDV_RADE_VERIFY
 
             // Start storage handling
             settingsTask_ = new storage::SettingsTask();
