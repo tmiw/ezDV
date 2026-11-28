@@ -2,19 +2,25 @@
 
 RADE V2's receiver and transmitter for the ESP32-S3, from
 [rade_c](https://github.com/freedv/rade_c) at commit
-`c8a3dc156045cae2cd251e1a4be0c304c9ddf2f9` (BSD 2-Clause, see `LICENSE`).
+`23c3746e488dd4825178b4abb857106a5f61a4e6` (BSD 2-Clause, see `LICENSE`).
 Changes are kept here rather than upstream.
 
 Changed from rade_c:
 
 - `rade_rx_v2.c/.h`: `rade_rx_v2_demod()` and `rade_rx_v2_decode()` split
   `rade_rx_v2_process()` in two, so the decoder can run on the other core.
-  The output is bit-identical to `rade_rx_v2_process()`.
+  The output is bit-identical to `rade_rx_v2_process()`. (rade_c's wrong
+  carrier detector and PI timing loop are in the demodulator half.)
 - `rade_bpf.c/.h`: the band-pass filter is one complex FIR with separate real
   and imaginary history, so a real input costs two real dot products per
   sample.
 - `rade_dec_v2.c/.h`: the decoder's layer buffer (3.7 KB) is in the state
   instead of on the stack.
+- `rade_rx_v2.c`: the wrong carrier detector (`corr_rot()`, `power()`)
+  accumulates in single precision, with four partial sums, instead of double:
+  the ESP32-S3 has no double precision FPU, and in double the detector took
+  about 50% of a core. On rade_c's test signal and on mistuned (+20, +-62.5,
+  +80 Hz) noisy copies of it the receiver's output is bit-identical.
 
 New:
 

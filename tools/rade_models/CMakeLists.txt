@@ -21,7 +21,7 @@ set(RADE ${FIRMWARE}/components/rade_v2)
 include(FetchContent)
 FetchContent_Declare(rade_c
     GIT_REPOSITORY https://github.com/freedv/rade_c.git
-    GIT_TAG c8a3dc156045cae2cd251e1a4be0c304c9ddf2f9)
+    GIT_TAG 23c3746e488dd4825178b4abb857106a5f61a4e6)
 FetchContent_GetProperties(rade_c)
 if(NOT rade_c_POPULATED)
     FetchContent_Populate(rade_c)
