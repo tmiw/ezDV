@@ -281,9 +281,10 @@ void RadeReceiver::process(struct FIFO* input, struct FIFO* output)
     int nin = rade_rx_v2_nin(rx);
     while (codec2_fifo_read(demodInput_, rxIn_, nin) == 0)
     {
-#if CONFIG_EZDV_RADE_VERIFY
+#if CONFIG_EZDV_RADE_VERIFY_RX
+        // (Only over the cable: in the loopback test PSRAM is short.)
         RadeVerify::RecordModem(rxIn_, nin);
-#endif // CONFIG_EZDV_RADE_VERIFY
+#endif // CONFIG_EZDV_RADE_VERIFY_RX
         for (int i = 0; i < nin; i++)
         {
             rxIq_[i].real = rxIn_[i] / 32767.0f;
