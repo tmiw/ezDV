@@ -98,7 +98,7 @@ namespace driver
 using namespace std::placeholders;
 
 TLV320::TLV320(I2CMaster* i2cMaster)
-    : DVTask("TLV320Driver", 15, 4096, tskNO_AFFINITY, 10, pdMS_TO_TICKS(10))
+    : DVTask("TLV320Driver", 17 /* above the DSP (FreeDVTask, FlexVitaTask): the I2S DMA only buffers 75 ms */, 4096, tskNO_AFFINITY, 10, pdMS_TO_TICKS(10))
     , audio::AudioInput(2, 2)
     , currentPage_(-1) // This will cause the page to be set to 0 on first I2C write.
     , i2sTxDevice_(nullptr)
