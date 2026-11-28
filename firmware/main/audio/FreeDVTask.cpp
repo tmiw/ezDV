@@ -352,6 +352,7 @@ bool FreeDVTask::verifyTick_()
             verify_ = VERIFY_DONE;
 #endif // CONFIG_EZDV_RADE_VERIFY_LOOPBACK
         }
+        driver::PrintRadioLevels();
         return true;
     }
 
@@ -396,10 +397,24 @@ bool FreeDVTask::verifyTick_()
 #endif // CONFIG_EZDV_RADE_VERIFY_LOOPBACK
             RadeVerify::Dump(RadeVerify::RX);
             driver::DumpRadioPcm();
+            RadeVerify::DumpModem();
             printf("VERIFY DONE\n");
             verify_ = VERIFY_DONE;
         }
     }
+
+    driver::PrintRadioLevels();
+
+    // The sync LED, as onTaskTick_ would set it (and sync changes in the log).
+    static bool lastSynced = false;
+    bool synced = verify_ == VERIFY_RECEIVING && radeRx_ != nullptr && radeRx_->isSynced();
+    if (synced != lastSynced)
+    {
+        ESP_LOGI(CURRENT_LOG_TAG, "verify: %s at %.1f s", synced ? "in sync" : "out of sync", (now - verifyStart_) / 1e6);
+        lastSynced = synced;
+    }
+    FreeDVSyncStateMessage message(synced);
+    publish(&message);
     return true;
 }
 #endif // CONFIG_EZDV_RADE_VERIFY

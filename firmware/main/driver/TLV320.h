@@ -44,6 +44,10 @@ using namespace ezdv::task;
 #if CONFIG_EZDV_RADE_VERIFY
 // Prints the radio input captured for the verification test ("PCM IDLE|SIGNAL").
 void DumpRadioPcm();
+
+// Prints the radio levels and audio glitch counts the TLV320 task saved for
+// the last second (once per second's worth).
+void PrintRadioLevels();
 #endif
 
 class TLV320 : public DVTask, public audio::AudioInput

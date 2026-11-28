@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstdio>
@@ -100,6 +101,58 @@ void Record(Which which, const float* frames, int numFrames)
         memcpy(&r.frames[n * KEPT_FEATURES], &frames[i * NB_TOTAL_FEATURES], KEPT_FEATURES * sizeof(float));
         r.num = n + 1;
     }
+}
+
+#define MAX_MODEM_SAMPLES (40 * 8000)
+namespace
+{
+short* Modem_ = nullptr;
+int ModemLen_ = 0;
+}
+
+void RecordModem(const short* samples, int n)
+{
+    if (Modem_ == nullptr)
+    {
+        if (ModemLen_ < 0) return;
+        Modem_ = (short*)heap_caps_malloc(MAX_MODEM_SAMPLES * sizeof(short), MALLOC_CAP_SPIRAM);
+        if (Modem_ == nullptr)
+        {
+            ESP_LOGW(CURRENT_LOG_TAG, "no PSRAM for the demodulator's input");
+            ModemLen_ = -1;
+            return;
+        }
+    }
+    n = std::min(n, MAX_MODEM_SAMPLES - ModemLen_);
+    if (n <= 0) return;
+    memcpy(&Modem_[ModemLen_], samples, n * sizeof(short));
+    ModemLen_ += n;
+}
+
+void DumpModem()
+{
+    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (Modem_ == nullptr) return;
+    const uint8_t* d = (const uint8_t*)Modem_;
+    size_t len = ModemLen_ * sizeof(short);
+    char line[4 * 192 / 3 + 1];
+    for (size_t off = 0; off < len; off += 192)
+    {
+        size_t n = std::min(len - off, (size_t)192), o = 0;
+        for (size_t i = 0; i < n; i += 3)
+        {
+            uint32_t v = d[off + i] << 16 | (i + 1 < n ? d[off + i + 1] << 8 : 0) | (i + 2 < n ? d[off + i + 2] : 0);
+            line[o++] = tab[v >> 18 & 63];
+            line[o++] = tab[v >> 12 & 63];
+            line[o++] = i + 1 < n ? tab[v >> 6 & 63] : '=';
+            line[o++] = i + 2 < n ? tab[v & 63] : '=';
+        }
+        line[o] = 0;
+        printf("PCM MODEM %s\n", line);
+        if ((off / 192) % 64 == 63) vTaskDelay(1);
+    }
+    printf("PCM MODEM END %d\n", ModemLen_);
+    fflush(stdout);
 }
 
 int NumFrames(Which which)

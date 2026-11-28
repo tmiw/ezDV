@@ -49,6 +49,11 @@ namespace RadeVerify
     // only the features loss.py uses kept), in base64, as
     // "FEAT <TX|RX> <line>" ... "FEAT <TX|RX> END <frames>".
     void Dump(Which which);
+
+    // The demodulator's input (8 kHz), from its first call, for reproducing
+    // the receiver on a host; printed as "PCM MODEM <line>" ... "PCM MODEM END <samples>".
+    void RecordModem(const short* samples, int n);
+    void DumpModem();
 }
 
 }

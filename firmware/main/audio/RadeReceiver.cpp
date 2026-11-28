@@ -281,12 +281,24 @@ void RadeReceiver::process(struct FIFO* input, struct FIFO* output)
     int nin = rade_rx_v2_nin(rx);
     while (codec2_fifo_read(demodInput_, rxIn_, nin) == 0)
     {
+#if CONFIG_EZDV_RADE_VERIFY
+        RadeVerify::RecordModem(rxIn_, nin);
+#endif // CONFIG_EZDV_RADE_VERIFY
         for (int i = 0; i < nin; i++)
         {
             rxIq_[i].real = rxIn_[i] / 32767.0f;
             rxIq_[i].imag = 0;
         }
         int rv = rade_rx_v2_demod(rx, demodLatents_, rxIq_);
+#if CONFIG_EZDV_RADE_VERIFY
+        // Why sync changes, for the verification test.
+        if ((rx->state == RADE_RX_V2_SYNC) != synced_ || (rv & 2))
+        {
+            ESP_LOGI(CURRENT_LOG_TAG, "sync %s%s: sym %d eoo %.3f wk_drops %d vetoes %d rho %.2f rho_sync %.2f snr %.1f dB f_off %.2f Hz clock %.1f ppm nonfinite %d",
+                rx->state == RADE_RX_V2_SYNC ? "on" : "off", (rv & 2) ? " (EOO)" : "", rx->s, rx->eoo_smooth, rx->n_wk_drop, rx->n_veto,
+                rx->rho, rx->rho_sync, rx->snr_est_dB, rx->freq_offset, rade_rx_v2_clock_offset_ppm(rx), rx->n_nonfinite);
+        }
+#endif // CONFIG_EZDV_RADE_VERIFY
         synced_ = rx->state == RADE_RX_V2_SYNC;
         if ((rv & 1) && xQueueSend(latents_, demodLatents_, 0) != pdTRUE && (droppedLatents_++ % 100) == 0)
         {

@@ -27,10 +27,22 @@ idf.py -B build_<role> -D SDKCONFIG=sdkconfig.<role> \
 | `rx` | `verify_rx.defaults` | Level 2, receiving board. From 25 s after boot, receives from the radio jack until the signal has come and gone or 60 s of features are recorded. |
 
 `CONFIG_EZDV_RADE_VERIFY_RADIO_DAC_VOLUME` overrides the saved radio output
-volume (TLV320 DAC steps of 0.5 dB; 1000 keeps the saved setting). Every build
-logs the radio channel's levels and AGC gain once a second, and the receiving
-board also captures 4 s of raw radio input with the line idle (20 s after
-boot) and during the signal (45 s).
+volume (TLV320 DAC steps of 0.5 dB; 1000 keeps the saved setting).
+
+Diagnostics:
+
+- The sync LED follows the receiver, as in normal use, and sync changes are
+  logged with the receiver's state (EOO, wrong carrier drops and vetoes, rho,
+  SNR, frequency and clock offset).
+- Once a second: the radio channel's levels, and audio glitches (radio output
+  padded with silence, radio input that didn't fit its FIFO, I2S DMA
+  underruns and overruns, and the audio task's longest gap between I2S
+  reads). Counts while nothing reads or writes the radio channel (before the
+  test, or the receiving board's output) are expected.
+- The receiving board captures 4 s of raw radio input (16 kHz) with the line
+  idle (20 s after boot) and during the signal (45 s), as `radio_idle.s16` /
+  `radio_signal.s16`, and the demodulator's first 40 s of input (8 kHz) as
+  `radio_modem.s16`, which rade_c's `rade_rx_wav --v2` can replay on a host.
 
 Flash the app, the bootloader, the partition table and the models
 (`idf.py -B build_<role> flash` writes them all).
