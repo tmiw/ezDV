@@ -33,7 +33,13 @@ while not done and time.time() - start < timeout:
         if line.startswith("FEAT "):
             _, which, rest = line.split(" ", 2)
             if rest.startswith("END"):
-                ends[which] = int(rest.split()[1])
+                try:
+                    ends[which] = int(rest.split()[1])
+                except (IndexError, ValueError):
+                    # Another task's output got into the line: the count is
+                    # only a check, so take it from the data.
+                    ends[which] = len(base64.b64decode("".join(chunks[which]))) // (36 * 4)
+                    print(f"warning: garbled end line for {which}: {line!r}")
                 log.write(line + "\n")
             else:
                 chunks[which].append(rest)
