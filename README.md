@@ -101,6 +101,11 @@ can flash ezDV over USB before trying it.*
 
 *To go back to a released version of the firmware, flash that version's "-full.tar.gz" file over USB.*
 
+### RADE V2 verification tests
+
+[tools/rade_verify](tools/rade_verify/README.md) has test firmware and scripts that run radae's RADE V2 verification
+procedure on ezDV: a software loopback on one ezDV, and a test over an audio cable between two of them.
+
 ### Recovering from a bad flash
 
 If the flash process fails (or you are flashing for the first time), you can manually place ezDV into flash mode by holding down the "GPIO0/Flash" button while pushing the "Reset" button on the board. Hold "GPIO0/Flash" for a second or so after releasing Reset, then release. You can then use ESP-IDF, the ESP Flash Tool or esptool to flash ezDV with working firmware.
