@@ -34,6 +34,9 @@
   SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
+#include "config.h"
+#include "cpu_support.h"
+
 #include "rade_rx_v2.h"
 #include "rade_dec_v2_data.h"
 #include "rade_v2_constants.h"
@@ -116,6 +119,7 @@ int rade_rx_v2_init(rade_rx_v2_state *rx, int bpf_en) {
 
     rx->timing_adj = 1;
     rx->timing_pi  = 1;
+    rx->arch = opus_select_arch();
 
     /* BPF */
     rx->bpf_en = bpf_en;
@@ -422,9 +426,7 @@ static void extract_symbol(rade_rx_v2_state *rx) {
    rade_rx_v2_decode. Returns 1 if either was written. */
 static int update_frame_sync_decode(rade_rx_v2_state *rx,
                                     float *features_out, float *latents_out,
-                                    int sig_det, int sine_det) {
-    int arch = 0;
-
+                                    int sig_det, int sine_det, int arch) {
     float metric = rade_frame_sync(&rx->sync_model, rx->az_hat, arch);
 
     int winning = 0;
@@ -448,7 +450,7 @@ static int update_frame_sync_decode(rade_rx_v2_state *rx,
 
 void rade_rx_v2_decode(rade_rx_v2_state *rx, float *features_out,
                        const float *latents) {
-    int arch = 0;
+    int arch = rx->arch;
 
     /* Decode latents -> features */
     int frames   = RADE_V2_FRAMES_PER_STEP;
@@ -741,7 +743,7 @@ static int process(rade_rx_v2_state *rx, float *features_out,
             eoo_flag   = 1;
         } else {
             /* Frame sync + decode */
-            valid_output = update_frame_sync_decode(rx, features_out, latents_out, sig_det, sine_det);
+            valid_output = update_frame_sync_decode(rx, features_out, latents_out, sig_det, sine_det, rx->arch);
             if (valid_output)
                 rx->i++;
         }

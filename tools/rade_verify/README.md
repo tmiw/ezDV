@@ -104,6 +104,18 @@ run to run.
 
 ## Results
 
+ezDV with rade_c `5f4b682`, 2026-12-28 (baseline 0.0794, so a pass is at most 0.0873):
+
+| Test | Loss | Acquisition |
+|---|---|---|
+| Level 1 | 0.0818 (+3.0%) | 1.24 s |
+
+Level 1's loss is lower than with `23c3746` because of how `tools/rade_models` makes the int8 weights. rade_c's model
+files at `23c3746` included Opus's `config.h` when built with `HAVE_CONFIG_H`, which sets `DISABLE_DEBUG_FLOAT` and so
+left only Opus's own int8 copies of the larger layers: ezDV's int8 weights were quantised a second time from those.
+From rade_c `c90d36a` the float weights are kept, so they're quantised once, from the floats. (The weights themselves
+are the same.) Level 2 hasn't been rerun yet.
+
 ezDV with rade_c `23c3746`, 2026-11-27 (baseline 0.0794, so a pass is at most 0.0873):
 
 | Test | Loss | Acquisition |

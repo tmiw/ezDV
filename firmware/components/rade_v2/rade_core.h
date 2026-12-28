@@ -33,6 +33,7 @@
 
 #include "opus_types.h"
 #include "nnet.h"
+#include "rade_weight_align.h"
 
 typedef struct RADEDec RADEDec; 
 typedef struct RADEEnc RADEEnc;

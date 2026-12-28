@@ -2,7 +2,7 @@
 
 RADE V2's receiver and transmitter for the ESP32-S3, from
 [rade_c](https://github.com/freedv/rade_c) at commit
-`23c3746e488dd4825178b4abb857106a5f61a4e6` (BSD 2-Clause, see `LICENSE`).
+`5f4b68214e415e57e5feb0a1db292e0d644e5dae` (BSD 2-Clause, see `LICENSE`).
 Changes are kept here rather than upstream.
 
 Changed from rade_c:
@@ -13,7 +13,9 @@ Changed from rade_c:
   carrier detector and PI timing loop are in the demodulator half.)
 - `rade_bpf.c/.h`: the band-pass filter is one complex FIR with separate real
   and imaginary history, so a real input costs two real dot products per
-  sample.
+  sample. (rade_c's own rewrite, which filters in blocks after mixing down,
+  costs the same per sample and needs 3.9 KB more state per filter, so
+  ezDV keeps this one.)
 - `rade_dec_v2.c/.h`: the decoder's layer buffer (3.7 KB) is in the state
   instead of on the stack.
 - `rade_rx_v2.c`: the wrong carrier detector (`corr_rot()`, `power()`)
