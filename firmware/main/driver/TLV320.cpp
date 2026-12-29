@@ -267,7 +267,8 @@ void TLV320::onTaskTick_()
         PcmLen_[w] += n;
     }
 #endif
-    int numRadio = radioIn_.process(channelData, numRead, radioData);
+    // No resampling when the radio's audio goes elsewhere (e.g. an IC-705).
+    int numRadio = rightChannelFifo != nullptr ? radioIn_.process(channelData, numRead, radioData) : 0;
 #if CONFIG_EZDV_RADE_VERIFY
     if (rightChannelFifo != nullptr && codec2_fifo_write(rightChannelFifo, radioData, numRadio) != 0) AdcDropped_ += numRadio;
 #else
@@ -294,7 +295,8 @@ void TLV320::onTaskTick_()
         }
 
         memset(radioData_, 0, sizeof(radioData_));
-        if (rightChannelFifo)
+        bool radioOut = rightChannelFifo && codec2_fifo_used(rightChannelFifo) > 0;
+        if (radioOut)
         {
             int n = std::min(codec2_fifo_used(rightChannelFifo), (int)RADIO_SAMPLES_PER_INTERVAL);
             codec2_fifo_read(rightChannelFifo, radioData, n);
@@ -302,10 +304,13 @@ void TLV320::onTaskTick_()
             if (n < RADIO_SAMPLES_PER_INTERVAL) { DacPadded_++; DacPaddedSamples_ += RADIO_SAMPLES_PER_INTERVAL - n; }
 #endif
         }
-        radioOut_.process(radioData, RADIO_SAMPLES_PER_INTERVAL, channelData);
-        for (auto index = 0; index < I2S_NUM_SAMPLES_PER_INTERVAL; index++)
+        if (radioOut) // silence needs no resampling (tempData is already zero)
         {
-            tempData[2*index + 1] = channelData[index];
+            radioOut_.process(radioData, RADIO_SAMPLES_PER_INTERVAL, channelData);
+            for (auto index = 0; index < I2S_NUM_SAMPLES_PER_INTERVAL; index++)
+            {
+                tempData[2*index + 1] = channelData[index];
+            }
         }
         
 #if CONFIG_EZDV_RADE_VERIFY
