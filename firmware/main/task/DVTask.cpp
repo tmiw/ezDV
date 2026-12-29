@@ -25,6 +25,11 @@
 
 #define CURRENT_LOG_TAG ("DVTask")
 
+// How long publish() waits for the subscriber list (in 100 ms tries), and
+// post() for room in a full queue.
+#define PUBLISH_LOCK_TRIES (20)
+#define FULL_QUEUE_WAIT_MS (20)
+
 namespace ezdv
 {
 
@@ -293,12 +298,22 @@ void DVTask::publish(DVTaskMessage* message)
     std::vector<DVTask*> tasksToPostTo;
 
     // Get the list of tasks to post to first so we don't deadlock.
+    // It's only ever held briefly, but a low-priority holder can be kept off
+    // the CPU for a while when the DSP tasks are busy: wait, rather than
+    // reboot. Give up on this one message only if something's really wrong.
     auto rv = xSemaphoreTake(SubscriberTasksByMessageTypeSemaphore_, pdMS_TO_TICKS(100));
+    for (int tries = 1; rv != pdTRUE && tries < PUBLISH_LOCK_TRIES; tries++)
+    {
+        if (tries == 1)
+        {
+            ESP_LOGW(CURRENT_LOG_TAG, "%s is still waiting for the task list to publish", taskName_);
+        }
+        rv = xSemaphoreTake(SubscriberTasksByMessageTypeSemaphore_, pdMS_TO_TICKS(100));
+    }
     if (rv != pdTRUE)
     {
-        ESP_LOGE(CURRENT_LOG_TAG, "Could not get task list in time for %s to publish", taskName_);
-        vTaskDelay(pdMS_TO_TICKS(100)); // flush debug output before crashing
-        assert(rv == pdTRUE);
+        ESP_LOGE(CURRENT_LOG_TAG, "Could not get task list in time for %s to publish, dropping message", taskName_);
+        return;
     }
 
     for (auto& taskPair : SubscriberTasksByMessageType_)
@@ -370,13 +385,21 @@ void DVTask::postHelper_(MessageEntry* entry)
 {
     if (taskQueue_ && isAwake())
     {
-        auto rv = xQueueSendToBack(taskQueue_, &entry, pdMS_TO_TICKS(100));
+        // Briefly: the sender may be one of the audio tasks.
+        auto rv = xQueueSendToBack(taskQueue_, &entry, pdMS_TO_TICKS(FULL_QUEUE_WAIT_MS));
         if (rv == errQUEUE_FULL)
         {
-            ESP_LOGE(CURRENT_LOG_TAG, "Task %s has a full queue! (maximum: %ld)", taskName_, taskQueueSize_);
-            vTaskDelay(pdMS_TO_TICKS(100));
+            // The task is falling behind (e.g. starved of CPU time). Losing
+            // a message beats rebooting; say so now and then.
+            int dropped = ++droppedMessages_;
+            if (dropped == 1 || dropped % 100 == 0)
+            {
+                ESP_LOGE(CURRENT_LOG_TAG, "Task %s has a full queue (maximum: %ld), %d messages dropped so far",
+                         taskName_, taskQueueSize_, dropped);
+            }
+            char* entryPtr = (char*)entry;
+            delete[] entryPtr;
         }
-        assert(rv != errQUEUE_FULL);
     }
     else
     {

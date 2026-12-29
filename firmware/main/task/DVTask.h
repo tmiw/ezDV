@@ -18,6 +18,7 @@
 #ifndef DV_TASK_H
 #define DV_TASK_H
 
+#include <atomic>
 #include <map>
 #include <deque>
 #include <functional>
@@ -260,6 +261,7 @@ private:
     TickType_t taskTick_;
 
     bool stackInPsram_;
+    std::atomic<int> droppedMessages_ {0};
     StackType_t* stack_;
     StaticTask_t* tcb_;
     TaskHandle_t suspendedTask_;
