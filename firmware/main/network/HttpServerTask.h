@@ -74,6 +74,7 @@ private:
         START_WIFI_SCAN = 12,
         STOP_WIFI_SCAN = 13,
         SERVE_STATIC_FILE = 14,
+        START_FLEX_DISCOVERY = 15,
     };
     
     template<uint32_t MSG_ID>
@@ -133,6 +134,7 @@ private:
     using RebootDeviceMessage = HttpRequestMessageCommon<REBOOT_DEVICE>;
     using StartWifiScanMessage = HttpRequestMessageCommon<START_WIFI_SCAN>;
     using StopWifiScanMessage = HttpRequestMessageCommon<STOP_WIFI_SCAN>;
+    using StartFlexDiscoveryMessage = HttpRequestMessageCommon<START_FLEX_DISCOVERY>;
     
     using WebSocketList = std::map<int, bool>; // int = socket ID, bool = currently scanning Wi-Fi networks
     
@@ -168,6 +170,7 @@ private:
 
     void onStartWifiScanMessage_(DVTask* origin, HttpServerTask::StartWifiScanMessage* message);
     void onStopWifiScanMessage_(DVTask* origin, HttpServerTask::StopWifiScanMessage* message);
+    void onStartFlexDiscoveryMessage_(DVTask* origin, HttpServerTask::StartFlexDiscoveryMessage* message);
     void onWifiNetworkListMessage_(DVTask* origin, WifiNetworkListMessage* message);
 
     // Helper to asynchronously serve static files.

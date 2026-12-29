@@ -69,9 +69,14 @@ namespace ezdv
 namespace network
 {
     
+// How long the Flex VITA task keeps listening for radios after the web UI
+// last asked to list them (when the radio isn't a Flex).
+#define FLEX_DISCOVERY_TIME_US (3 * 60 * 1000000ULL)
+
 NetworkTask::NetworkTask(audio::AudioInput* freedvHandler, audio::AudioInput* tlv320Handler, audio::AudioInput* audioMixer, audio::VoiceKeyerTask* vkTask)
     : ezdv::task::DVTask("NetworkTask", 5, 4096, tskNO_AFFINITY, 64)
     , wifiScanTimer_(this, this, &NetworkTask::triggerWifiScan_, 5000000, "WifiScanTimer") // 5 seconds between Wi-Fi scans
+    , flexDiscoveryTimer_(this, this, &NetworkTask::endFlexDiscovery_, FLEX_DISCOVERY_TIME_US, "FlexDiscoveryTimer")
     , icomRestartTimer_(this, this, &NetworkTask::restartIcomConnection_, 10000000, "IcomRestartTimer") // 10 seconds, then restart Icom control task.
     , icomControlTask_(nullptr)
     , icomAudioTask_(nullptr)
@@ -93,6 +98,7 @@ NetworkTask::NetworkTask(audio::AudioInput* freedvHandler, audio::AudioInput* tl
 
     registerMessageHandler(this, &NetworkTask::onWifiScanStartMessage_);
     registerMessageHandler(this, &NetworkTask::onWifiScanStopMessage_);
+    registerMessageHandler(this, &NetworkTask::onStartFlexDiscoveryMessage_);
 
     // Handlers for internal messages (intended to make events that happen
     // on ESP-IDF tasks happen on this one instead).
@@ -158,12 +164,7 @@ void NetworkTask::onTaskSleep_()
         icomControlTask_ = nullptr;
     }
 
-    if (flexVitaTask_ != nullptr)
-    {
-        sleep(flexVitaTask_, pdMS_TO_TICKS(1000));
-        delete flexVitaTask_;
-        flexVitaTask_ = nullptr;
-    }
+    stopFlexVitaTask_();
 
     if (flexTcpTask_ != nullptr)
     {
@@ -251,14 +252,6 @@ void NetworkTask::onNetworkConnected_(bool client, char* ip, uint8_t* macAddress
         publish(&ipAssigned);
     }
     
-    // Start the VITA task here since we need it to be able to 
-    // get UDP broadcasts from the radio.
-    if (flexVitaTask_ == nullptr)
-    {
-        flexVitaTask_ = new flex::FlexVitaTask();
-        start(flexVitaTask_, pdMS_TO_TICKS(1000));
-    }
-    
     // Get the current Icom radio settings
     if (!overrideWifiSettings_)
     {
@@ -308,6 +301,10 @@ void NetworkTask::onNetworkConnected_(bool client, char* ip, uint8_t* macAddress
                         case 1:
                         {
                             ESP_LOGI(CURRENT_LOG_TAG, "Starting FlexRadio connectivity");
+
+                            // The VITA task gets the radio's UDP broadcasts
+                            // and audio, so it goes first.
+                            startFlexVitaTask_();
 
                             flexTcpTask_ = new flex::FlexTcpTask();
                             start(flexTcpTask_, pdMS_TO_TICKS(1000));
@@ -384,12 +381,7 @@ void NetworkTask::onNetworkDisconnected_()
         flexTcpTask_ = nullptr;
     }
 
-    if (flexVitaTask_ != nullptr)
-    {
-        sleep(flexVitaTask_, pdMS_TO_TICKS(1000));
-        delete flexVitaTask_;
-        flexVitaTask_ = nullptr;
-    }
+    stopFlexVitaTask_();
 
     // Shut down HTTP server.
     disableHttp_();
@@ -686,6 +678,55 @@ void NetworkTask::onWifiScanStopMessage_(DVTask* origin, StopWifiScanMessage* me
     ESP_LOGI(CURRENT_LOG_TAG, "Stopping Wi-Fi scan");
     
     wifiScanTimer_.stop();
+}
+
+void NetworkTask::startFlexVitaTask_()
+{
+    if (flexVitaTask_ == nullptr)
+    {
+        flexVitaTask_ = new flex::FlexVitaTask();
+        start(flexVitaTask_, pdMS_TO_TICKS(1000));
+    }
+}
+
+void NetworkTask::stopFlexVitaTask_()
+{
+    flexDiscoveryTimer_.stop();
+    if (flexVitaTask_ != nullptr)
+    {
+        sleep(flexVitaTask_, pdMS_TO_TICKS(1000));
+        delete flexVitaTask_;
+        flexVitaTask_ = nullptr;
+    }
+}
+
+void NetworkTask::onStartFlexDiscoveryMessage_(DVTask* origin, StartFlexDiscoveryMessage* message)
+{
+    // Only while connected (the task needs the network), and never in the
+    // way of a Flex that's in use: then the task is running already.
+    if (interfaceList_.empty() || (radioRunning_ && radioType_ == 1))
+    {
+        return;
+    }
+
+    if (flexVitaTask_ == nullptr)
+    {
+        ESP_LOGI(CURRENT_LOG_TAG, "Listening for Flex radios for the web UI");
+    }
+    startFlexVitaTask_();
+    flexDiscoveryTimer_.stop();
+    flexDiscoveryTimer_.start(true);
+}
+
+void NetworkTask::endFlexDiscovery_(DVTimer*)
+{
+    if (radioRunning_ && radioType_ == 1)
+    {
+        return;
+    }
+
+    ESP_LOGI(CURRENT_LOG_TAG, "No longer listening for Flex radios");
+    stopFlexVitaTask_();
 }
 
 void NetworkTask::onApAssignedIpMessage_(DVTask* origin, ApAssignedIpMessage* message)

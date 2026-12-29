@@ -109,6 +109,12 @@ var updateRadioFormState = function()
     if ($("#radioType").val() == "1")
     {
         disabled = true;
+
+        // ezDV only listens for Flex radios when asked (or when using one).
+        if (typeof ws !== "undefined" && ws.readyState == WebSocket.OPEN)
+        {
+            ws.send(JSON.stringify({ "type": "startFlexDiscovery" }));
+        }
         
         // Update drop-down with current radio list.
         var radioSelectBox = $("#radioList");

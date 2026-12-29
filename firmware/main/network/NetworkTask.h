@@ -155,6 +155,7 @@ private:
     };
 
     DVTimer wifiScanTimer_;
+    DVTimer flexDiscoveryTimer_;
     DVTimer icomRestartTimer_;
     HttpServerTask httpServerTask_;
     icom::IcomSocketTask* icomControlTask_;
@@ -194,6 +195,13 @@ private:
     void onWifiSettingsMessage_(DVTask* origin, storage::WifiSettingsMessage* message);
     void onWifiScanStartMessage_(DVTask* origin, StartWifiScanMessage* message);
     void onWifiScanStopMessage_(DVTask* origin, StopWifiScanMessage* message);
+    void onStartFlexDiscoveryMessage_(DVTask* origin, StartFlexDiscoveryMessage* message);
+
+    // The Flex VITA task (and the internal RAM it needs) runs only for a
+    // Flex radio, or for a while after the web UI asks to list Flex radios.
+    void startFlexVitaTask_();
+    void stopFlexVitaTask_();
+    void endFlexDiscovery_(DVTimer*);
     
     void restartIcomConnection_(DVTimer*);
     void triggerWifiScan_(DVTimer*);

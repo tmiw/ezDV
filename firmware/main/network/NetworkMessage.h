@@ -48,6 +48,7 @@ enum NetworkMessageTypes
     WIFI_SCAN_START = 8,
     WIFI_SCAN_STOP = 9,
     IP_ASSIGNED = 10,
+    FLEX_DISCOVERY_START = 11,
 };
 
 template<uint32_t MSG_ID>
@@ -144,6 +145,7 @@ class EnableDisableMessageCommon : public DVTaskMessageBase<MSG_ID, EnableDisabl
 
 using StartWifiScanMessage = EnableDisableMessageCommon<WIFI_SCAN_START>;
 using StopWifiScanMessage = EnableDisableMessageCommon<WIFI_SCAN_STOP>;
+using StartFlexDiscoveryMessage = EnableDisableMessageCommon<FLEX_DISCOVERY_START>;
 
 class IpAddressAssignedMessage : public DVTaskMessageBase<IP_ASSIGNED, IpAddressAssignedMessage>
 {

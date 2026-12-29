@@ -118,6 +118,7 @@ HttpServerTask::HttpServerTask()
 
     registerMessageHandler(this, &HttpServerTask::onStartWifiScanMessage_);
     registerMessageHandler(this, &HttpServerTask::onStopWifiScanMessage_);
+    registerMessageHandler(this, &HttpServerTask::onStartFlexDiscoveryMessage_);
     registerMessageHandler(this, &HttpServerTask::onWifiNetworkListMessage_);
 
     registerMessageHandler(this, &HttpServerTask::onHttpServeStaticFileMessage_);
@@ -479,6 +480,11 @@ esp_err_t HttpServerTask::ServeWebsocketPage_(httpd_req_t *req)
                 else if (!strcmp(type, "startWifiScan"))
                 {
                     StartWifiScanMessage message(fd, jsonMessage);
+                    thisObj->post(&message);
+                }
+                else if (!strcmp(type, "startFlexDiscovery"))
+                {
+                    StartFlexDiscoveryMessage message(fd, jsonMessage);
                     thisObj->post(&message);
                 }
                 else if (!strcmp(type, "stopWifiScan"))
@@ -1591,6 +1597,14 @@ void HttpServerTask::onStartWifiScanMessage_(DVTask* origin, StartWifiScanMessag
     publish(&request);
 
     activeWebSockets_[message->fd] = true;
+}
+
+void HttpServerTask::onStartFlexDiscoveryMessage_(DVTask* origin, HttpServerTask::StartFlexDiscoveryMessage* message)
+{
+    ezdv::network::StartFlexDiscoveryMessage request;
+    publish(&request);
+
+    cJSON_Delete(message->request);
 }
 
 void HttpServerTask::onStopWifiScanMessage_(DVTask* origin, HttpServerTask::StopWifiScanMessage* message)
