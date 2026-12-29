@@ -49,7 +49,7 @@ extern const int fargan_arrays_q8_count;
 #define DEMOD_INPUT_SAMPLES (2400) /* 300 ms at 8 kHz */
 #define MAX_QUEUED_LATENTS (8)     /* 320 ms of latents */
 #define MAX_QUEUED_FRAMES (32)     /* 320 ms of features */
-#define RECEIVE_TASK_STACK (16 * 1024) /* about 13.5 KB used: the decoder's conv layers take 1792 inputs (7 KB) */
+#define RECEIVE_TASK_STACK (12 * 1024) /* about 10.5 KB used: the decoder's conv layers take 1792 inputs (7 KB) */
 #define DECODES_PER_REPORT (250)   /* 10 s of signal */
 #define RECEIVE_TASK_PRIORITY (14)
 #define RECEIVE_TASK_CORE (1)

@@ -62,6 +62,7 @@ void EthernetInterface::bringUp()
     esp_derive_local_mac(local_mac_1, base_mac_addr);
     
     eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();      // apply default common MAC configuration
+    mac_config.rx_task_stack_size = 2560; // about 750 bytes are used of the default 4 KB
     eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();      // apply default PHY configuration
     phy_config.phy_addr = 1;                                     // alter the PHY address according to your board design
     phy_config.reset_gpio_num = -1;                              // alter the GPIO used for PHY reset
