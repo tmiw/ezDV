@@ -33,7 +33,7 @@ namespace icom
 IcomSocketTask::IcomSocketTask(SocketType socketType)
     : DVTask(
         GetTaskName_(socketType), 
-        (socketType == AUDIO_SOCKET) ? 16 : 10, 
+        16, // control and CI-V too: at 10 they lose packets when RADE is busy and the radio drops us
         3500, 
         (socketType == AUDIO_SOCKET) ? 1 : tskNO_AFFINITY, 
         (socketType == AUDIO_SOCKET) ? 512 : 256, pdMS_TO_TICKS(20))

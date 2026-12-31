@@ -15,9 +15,13 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
 
@@ -40,8 +44,72 @@
 // Tag to prepend to log entries coming from this file.
 #define CURRENT_LOG_TAG ("TLV320Driver")
 
-// Timer constants below are for 8000 Hz sample rate
-#define I2S_NUM_SAMPLES_PER_INTERVAL (160)
+// The codec's sample rate: the headset (user) channel's. The radio channel
+// is resampled to and from RADIO_SAMPLE_RATE (see AudioInput.h).
+#define SAMPLE_RATE USER_SAMPLE_RATE
+#define RADIO_RESAMPLER_CUTOFF_HZ (3700)
+#define RADIO_RESAMPLER_TAPS (64)
+
+
+
+#if CONFIG_EZDV_RADE_VERIFY
+namespace
+{
+// Radio channel levels for the verification build, logged every second.
+struct LevelStats
+{
+    double sumSq = 0;
+    int peak = 0, clipped = 0, n = 0;
+    void add(const short* x, int count, int stride)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            int v = x[i * stride];
+            int a = v < 0 ? -v : v;
+            sumSq += (double)v * v;
+            if (a > peak) peak = a;
+            if (a >= 32000) clipped++;
+        }
+        n += count;
+    }
+    float rmsDb() const { return n ? 10 * log10f((float)(sumSq / n) / (32768.0f * 32768.0f) + 1e-12f) : -120; }
+    float peakDb() const { return 20 * log10f(peak / 32768.0f + 1e-6f); }
+};
+LevelStats AdcStats_, DacStats_;
+int64_t LevelStart_ = 0;
+
+// Audio stream glitches: radio output intervals padded with silence (and
+// samples padded), radio input samples that didn't fit in the FIFO, and I2S
+// DMA underruns/overruns.
+int DacPadded_ = 0, DacPaddedSamples_ = 0, AdcDropped_ = 0;
+volatile int I2sTxUnderruns_ = 0, I2sRxOverruns_ = 0;
+// Timing of the audio task's loop: the longest gap between I2S reads, and the
+// longest I2S read and write calls (us).
+int64_t LastReadEnd_ = 0;
+int WorstReadGap_ = 0, WorstRead_ = 0, WorstWrite_ = 0;
+
+bool IRAM_ATTR OnI2sSendOverflow_(i2s_chan_handle_t, i2s_event_data_t*, void*)
+{
+    I2sTxUnderruns_ = I2sTxUnderruns_ + 1;
+    return false;
+}
+
+bool IRAM_ATTR OnI2sRecvOverflow_(i2s_chan_handle_t, i2s_event_data_t*, void*)
+{
+    I2sRxOverruns_ = I2sRxOverruns_ + 1;
+    return false;
+}
+
+// Raw radio input (16 kHz) while the line is idle and while a signal is
+// expected, for looking at the noise.
+#define PCM_SECONDS (4)
+#define PCM_SAMPLES (PCM_SECONDS * SAMPLE_RATE)
+const int64_t PcmStartUs_[2] = { 20000000, 45000000 };
+const char* PcmNames_[2] = { "IDLE", "SIGNAL" };
+short* Pcm_[2] = { nullptr, nullptr };
+int PcmLen_[2] = { 0, 0 };
+}
+#endif
 
 namespace ezdv
 {
@@ -52,13 +120,15 @@ namespace driver
 using namespace std::placeholders;
 
 TLV320::TLV320(I2CMaster* i2cMaster)
-    : DVTask("TLV320Driver", 15, 4096, tskNO_AFFINITY, 10, pdMS_TO_TICKS(10))
+    : DVTask("TLV320Driver", 17 /* above the DSP (FreeDVTask, FlexVitaTask): the I2S DMA only buffers 75 ms */, 4096, tskNO_AFFINITY, 10, pdMS_TO_TICKS(10))
     , audio::AudioInput(2, 2)
     , currentPage_(-1) // This will cause the page to be set to 0 on first I2C write.
     , i2sTxDevice_(nullptr)
     , i2sRxDevice_(nullptr)
     , int1Gpio_(this, std::bind(&TLV320::onInterrupt1Fire_, this, _2), false, true, false)
     , int2Gpio_(this, std::bind(&TLV320::onInterrupt2Fire_, this, _2), false, true, false)
+    , radioIn_(SAMPLE_RATE, RADIO_SAMPLE_RATE, RADIO_RESAMPLER_CUTOFF_HZ, RADIO_RESAMPLER_TAPS)
+    , radioOut_(RADIO_SAMPLE_RATE, SAMPLE_RATE, RADIO_RESAMPLER_CUTOFF_HZ, RADIO_RESAMPLER_TAPS)
 {
     // Register message handlers
     registerMessageHandler<storage::LeftChannelVolumeMessage>(this, &TLV320::onLeftChannelVolume_);
@@ -146,40 +216,200 @@ void TLV320::onTaskSleep_()
 void TLV320::onTaskTick_()
 {
     if (i2sRxDevice_ == nullptr || i2sTxDevice_ == nullptr) return;
+#if CONFIG_EZDV_RADE_VERIFY
+    logRadioLevels_();
+#endif
 
-    short tempData[I2S_NUM_SAMPLES_PER_INTERVAL * 2];
-    memset(tempData, 0, sizeof(tempData));
+    short* tempData = tempData_;
+    memset(tempData_, 0, sizeof(tempData_));
     
     // Perform read from I2S. 
-    size_t bytesRead = sizeof(tempData);
-    ESP_ERROR_CHECK(i2s_channel_read(i2sRxDevice_, tempData, sizeof(tempData), &bytesRead, portMAX_DELAY));
+    size_t bytesRead = sizeof(tempData_);
+#if CONFIG_EZDV_RADE_VERIFY
+    int64_t readStart = esp_timer_get_time();
+    if (LastReadEnd_ != 0) WorstReadGap_ = std::max(WorstReadGap_, (int)(readStart - LastReadEnd_));
+#endif
+    ESP_ERROR_CHECK(i2s_channel_read(i2sRxDevice_, tempData, sizeof(tempData_), &bytesRead, portMAX_DELAY));
+#if CONFIG_EZDV_RADE_VERIFY
+    LastReadEnd_ = esp_timer_get_time();
+    WorstRead_ = std::max(WorstRead_, (int)(LastReadEnd_ - readStart));
+#endif
 
-    // Output channel bytes to configured output FIFOs.
+    // Output channel bytes to configured output FIFOs: the user's as is,
+    // the radio's at 8 kHz.
     struct FIFO* leftChannelFifo = getAudioOutput(audio::AudioInput::ChannelLabel::LEFT_CHANNEL);
     struct FIFO* rightChannelFifo = getAudioOutput(audio::AudioInput::ChannelLabel::RIGHT_CHANNEL);
-    for (int index = 0; index < bytesRead / 2 / sizeof(short); index++)
+    int numRead = bytesRead / 2 / sizeof(short);
+    short* channelData = channelData_;
+    short* radioData = radioData_;
+    for (int index = 0; index < numRead; index++)
     {
-        if (leftChannelFifo != nullptr) codec2_fifo_write(leftChannelFifo, &tempData[2*index], 1);
-        if (rightChannelFifo != nullptr) codec2_fifo_write(rightChannelFifo, &tempData[2*index + 1], 1);
+        channelData[index] = tempData[2*index];
     }
+    if (leftChannelFifo != nullptr) codec2_fifo_write(leftChannelFifo, channelData, numRead);
+    for (int index = 0; index < numRead; index++)
+    {
+        channelData[index] = tempData[2*index + 1];
+    }
+#if CONFIG_EZDV_RADE_VERIFY
+    AdcStats_.add(channelData, numRead, 1);
+    for (int w = 0; w < 2; w++)
+    {
+        int64_t now = esp_timer_get_time();
+        if (now < PcmStartUs_[w] || PcmLen_[w] >= PCM_SAMPLES) continue;
+        if (Pcm_[w] == nullptr)
+        {
+            Pcm_[w] = (short*)heap_caps_malloc(PCM_SAMPLES * sizeof(short), MALLOC_CAP_SPIRAM);
+            if (Pcm_[w] == nullptr) { PcmLen_[w] = PCM_SAMPLES; continue; }
+        }
+        int n = std::min(numRead, PCM_SAMPLES - PcmLen_[w]);
+        memcpy(&Pcm_[w][PcmLen_[w]], channelData, n * sizeof(short));
+        PcmLen_[w] += n;
+    }
+#endif
+    // No resampling when the radio's audio goes elsewhere (e.g. an IC-705).
+    int numRadio = rightChannelFifo != nullptr ? radioIn_.process(channelData, numRead, radioData) : 0;
+#if CONFIG_EZDV_RADE_VERIFY
+    if (rightChannelFifo != nullptr && codec2_fifo_write(rightChannelFifo, radioData, numRadio) != 0) AdcDropped_ += numRadio;
+#else
+    if (rightChannelFifo != nullptr) codec2_fifo_write(rightChannelFifo, radioData, numRadio);
+#endif
 
     leftChannelFifo = getAudioInput(audio::AudioInput::ChannelLabel::LEFT_CHANNEL);
     rightChannelFifo = getAudioInput(audio::AudioInput::ChannelLabel::RIGHT_CHANNEL);
     if ((leftChannelFifo && codec2_fifo_used(leftChannelFifo) >= I2S_NUM_SAMPLES_PER_INTERVAL) || 
-        (rightChannelFifo && codec2_fifo_used(rightChannelFifo) >= I2S_NUM_SAMPLES_PER_INTERVAL))
+        (rightChannelFifo && codec2_fifo_used(rightChannelFifo) >= RADIO_SAMPLES_PER_INTERVAL))
     {
-        memset(tempData, 0, sizeof(tempData));
+        memset(tempData_, 0, sizeof(tempData_));
         
+        // Whatever there is of each, padded with silence.
+        memset(channelData_, 0, sizeof(channelData_));
+        if (leftChannelFifo)
+        {
+            int n = std::min(codec2_fifo_used(leftChannelFifo), (int)I2S_NUM_SAMPLES_PER_INTERVAL);
+            codec2_fifo_read(leftChannelFifo, channelData, n);
+        }
         for (auto index = 0; index < I2S_NUM_SAMPLES_PER_INTERVAL; index++)
         {
-            if (leftChannelFifo) codec2_fifo_read(leftChannelFifo, &tempData[2*index], 1);
-            if (rightChannelFifo) codec2_fifo_read(rightChannelFifo, &tempData[2*index + 1], 1);
+            tempData[2*index] = channelData[index];
+        }
+
+        memset(radioData_, 0, sizeof(radioData_));
+        bool radioOut = rightChannelFifo && codec2_fifo_used(rightChannelFifo) > 0;
+        if (radioOut)
+        {
+            int n = std::min(codec2_fifo_used(rightChannelFifo), (int)RADIO_SAMPLES_PER_INTERVAL);
+            codec2_fifo_read(rightChannelFifo, radioData, n);
+#if CONFIG_EZDV_RADE_VERIFY
+            if (n < RADIO_SAMPLES_PER_INTERVAL) { DacPadded_++; DacPaddedSamples_ += RADIO_SAMPLES_PER_INTERVAL - n; }
+#endif
+        }
+        if (radioOut) // silence needs no resampling (tempData is already zero)
+        {
+            radioOut_.process(radioData, RADIO_SAMPLES_PER_INTERVAL, channelData);
+            for (auto index = 0; index < I2S_NUM_SAMPLES_PER_INTERVAL; index++)
+            {
+                tempData[2*index + 1] = channelData[index];
+            }
         }
         
+#if CONFIG_EZDV_RADE_VERIFY
+        DacStats_.add(&tempData[1], I2S_NUM_SAMPLES_PER_INTERVAL, 2);
+#endif
         size_t bytesWritten = 0;
-        ESP_ERROR_CHECK(i2s_channel_write(i2sTxDevice_, tempData, sizeof(tempData), &bytesWritten, portMAX_DELAY));
+#if CONFIG_EZDV_RADE_VERIFY
+        int64_t writeStart = esp_timer_get_time();
+#endif
+        ESP_ERROR_CHECK(i2s_channel_write(i2sTxDevice_, tempData, sizeof(tempData_), &bytesWritten, portMAX_DELAY));
+#if CONFIG_EZDV_RADE_VERIFY
+        WorstWrite_ = std::max(WorstWrite_, (int)(esp_timer_get_time() - writeStart));
+#endif
     }
 }
+
+#if CONFIG_EZDV_RADE_VERIFY
+// Saves the last second's radio levels and glitch counts, for
+// PrintRadioLevels() to print from another task: anything that can block (the
+// console, I2C) stays out of the audio task.
+namespace
+{
+portMUX_TYPE LevelsLock_ = portMUX_INITIALIZER_UNLOCKED;
+struct LevelsSnapshot
+{
+    float adcRms, adcPeak, dacRms, dacPeak;
+    int adcClipped, dacClipped, dacPadded, dacPaddedSamples, adcDropped, i2sUnderruns, i2sOverruns;
+    int worstReadGap, worstRead, worstWrite;
+    bool fresh;
+} Levels_ = {};
+}
+
+void TLV320::logRadioLevels_()
+{
+    int64_t now = esp_timer_get_time();
+    if (LevelStart_ == 0) LevelStart_ = now;
+    if (now - LevelStart_ < 1000000) return;
+    LevelStart_ = now;
+
+    LevelsSnapshot l = { AdcStats_.rmsDb(), AdcStats_.peakDb(), DacStats_.rmsDb(), DacStats_.peakDb(),
+        AdcStats_.clipped, DacStats_.clipped, DacPadded_, DacPaddedSamples_, AdcDropped_,
+        (int)I2sTxUnderruns_, (int)I2sRxOverruns_, WorstReadGap_, WorstRead_, WorstWrite_, true };
+    WorstReadGap_ = WorstRead_ = WorstWrite_ = 0;
+    portENTER_CRITICAL(&LevelsLock_);
+    Levels_ = l;
+    portEXIT_CRITICAL(&LevelsLock_);
+
+    AdcStats_ = LevelStats();
+    DacStats_ = LevelStats();
+    DacPadded_ = DacPaddedSamples_ = AdcDropped_ = 0;
+    I2sTxUnderruns_ = 0;
+    I2sRxOverruns_ = 0;
+}
+
+void PrintRadioLevels()
+{
+    portENTER_CRITICAL(&LevelsLock_);
+    LevelsSnapshot l = Levels_;
+    Levels_.fresh = false;
+    portEXIT_CRITICAL(&LevelsLock_);
+    if (!l.fresh) return;
+    ESP_LOGI("TLV320Driver", "levels: radio ADC rms %.1f dBFS peak %.1f dBFS clipped %d; radio DAC rms %.1f dBFS peak %.1f dBFS clipped %d; "
+        "glitches: DAC padded %d (%d samples), ADC dropped %d, I2S underruns %d overruns %d; worst read gap %.1f ms, read %.1f ms, write %.1f ms",
+        l.adcRms, l.adcPeak, l.adcClipped, l.dacRms, l.dacPeak, l.dacClipped,
+        l.dacPadded, l.dacPaddedSamples, l.adcDropped, l.i2sUnderruns, l.i2sOverruns,
+        l.worstReadGap / 1000.0f, l.worstRead / 1000.0f, l.worstWrite / 1000.0f);
+}
+#endif
+
+#if CONFIG_EZDV_RADE_VERIFY
+void DumpRadioPcm()
+{
+    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (int w = 0; w < 2; w++)
+    {
+        if (Pcm_[w] == nullptr) continue;
+        const uint8_t* d = (const uint8_t*)Pcm_[w];
+        size_t len = PcmLen_[w] * sizeof(short);
+        char line[4 * 192 / 3 + 1];
+        for (size_t off = 0; off < len; off += 192)
+        {
+            size_t n = std::min(len - off, (size_t)192), o = 0;
+            for (size_t i = 0; i < n; i += 3)
+            {
+                uint32_t v = d[off + i] << 16 | (i + 1 < n ? d[off + i + 1] << 8 : 0) | (i + 2 < n ? d[off + i + 2] : 0);
+                line[o++] = tab[v >> 18 & 63];
+                line[o++] = tab[v >> 12 & 63];
+                line[o++] = i + 1 < n ? tab[v >> 6 & 63] : '=';
+                line[o++] = i + 2 < n ? tab[v & 63] : '=';
+            }
+            line[o] = 0;
+            printf("PCM %s %s\n", PcmNames_[w], line);
+            if ((off / 192) % 64 == 63) vTaskDelay(1);
+        }
+        printf("PCM %s END %d\n", PcmNames_[w], PcmLen_[w]);
+    }
+    fflush(stdout);
+}
+#endif
 
 void TLV320::setVolumeCommon_(uint8_t reg, int8_t vol)
 {
@@ -194,7 +424,12 @@ void TLV320::onLeftChannelVolume_(DVTask* origin, storage::LeftChannelVolumeMess
 
 void TLV320::onRightChannelVolume_(DVTask* origin, storage::RightChannelVolumeMessage* message)
 {
+#if defined(CONFIG_EZDV_RADE_VERIFY_RADIO_DAC_VOLUME) && CONFIG_EZDV_RADE_VERIFY_RADIO_DAC_VOLUME != 1000
+    ESP_LOGI(CURRENT_LOG_TAG, "verify: radio output volume %d instead of the saved %d", CONFIG_EZDV_RADE_VERIFY_RADIO_DAC_VOLUME, message->volume);
+    setVolumeCommon_(66, CONFIG_EZDV_RADE_VERIFY_RADIO_DAC_VOLUME);
+#else
     setVolumeCommon_(66, message->volume);
+#endif
 }
 
 void TLV320::setPage_(uint8_t page)
@@ -259,17 +494,25 @@ void TLV320::initializeI2S_()
     
     // Allocate a new full duplex channel and get the handles of the channels
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &i2sTxDevice_, &i2sRxDevice_));
+#if CONFIG_EZDV_RADE_VERIFY
+    i2s_event_callbacks_t txCallbacks = {};
+    txCallbacks.on_send_q_ovf = OnI2sSendOverflow_;
+    ESP_ERROR_CHECK(i2s_channel_register_event_callback(i2sTxDevice_, &txCallbacks, nullptr));
+    i2s_event_callbacks_t rxCallbacks = {};
+    rxCallbacks.on_recv_q_ovf = OnI2sRecvOverflow_;
+    ESP_ERROR_CHECK(i2s_channel_register_event_callback(i2sRxDevice_, &rxCallbacks, nullptr));
+#endif
 
     // Set up configuration for the I2S device:
-    //     8 KHz sample rate
+    //     16 KHz sample rate
     //     Philips format (1 bit shifted, 16 bit/channel stereo)
     //     GPIOs as listed
     i2s_std_config_t i2sConfiguration = {
         .clk_cfg = {
-            .sample_rate_hz = 8000,
+            .sample_rate_hz = SAMPLE_RATE,
             .clk_src = I2S_CLK_SRC_DEFAULT,
             .ext_clk_freq_hz = 0, // ignored by ESP-IDF
-            .mclk_multiple = I2S_MCLK_MULTIPLE_256,
+            .mclk_multiple = I2S_MCLK_MULTIPLE_256, // MCLK = 4.096 MHz, for the codec's PLL
         },
         .slot_cfg = I2S_STD_PHILIP_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
@@ -285,9 +528,6 @@ void TLV320::initializeI2S_()
             },
         },
     };
-    
-    // Set clock multiplier to 512 to support increased DAC oversampling ratio
-    i2sConfiguration.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_512;
 
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(i2sTxDevice_, &i2sConfiguration));
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(i2sRxDevice_, &i2sConfiguration));
@@ -318,24 +558,24 @@ void TLV320::tlv320HardReset_()
 
 void TLV320::tlv320ConfigureClocks_()
 {
-    // Clock calculations for 8K sample rate per guide at 
+    // Clock calculations for 16K sample rate per guide at 
     // https://www.ti.com/lit/an/slaa404c/slaa404c.pdf
             
     // AOSR = 128
-    // DOSR = 768
-    // ADC_FS = 8K
-    // DAC_FS = 8K
-    // ADC_MOD_CLK = AOSR * ADC_FS = 128 * 8000 = 1.024 MHz <= 6.758 MHz
-    // DAC_MOD_CLK = DOSR * DAC_FS = 768 * 8000 = 6.144 MHz <= 6.758 MHz
+    // DOSR = 384
+    // ADC_FS = 16K
+    // DAC_FS = 16K
+    // ADC_MOD_CLK = AOSR * ADC_FS = 128 * 16000 = 2.048 MHz <= 6.758 MHz
+    // DAC_MOD_CLK = DOSR * DAC_FS = 384 * 16000 = 6.144 MHz <= 6.758 MHz
     
     // ADC Processing Block = PRB_R1
     // DAC Processing Block = PRB_P1
-    // MADC = 48
+    // MADC = 24
     // MDAC = 8
-    // ADC_CLK = MADC * ADC_MOD_CLK = 48 * 1.024 MHz = 49.152 MHz
+    // ADC_CLK = MADC * ADC_MOD_CLK = 24 * 2.048 MHz = 49.152 MHz
     // DAC_CLK = MDAC * DAC_MOD_CLK = 8 * 6.144 MHz = 49.152 MHz
-    // (MADC * AOSR) / 32 = 6144 / 32 = 192 >= RC(R1) = 6
-    // (MDAC * DOSR) / 32 = 6144 / 32 = 192 >= RC(P1) = 8
+    // (MADC * AOSR) / 32 = 3072 / 32 = 96 >= RC(R1) = 6
+    // (MDAC * DOSR) / 32 = 3072 / 32 = 96 >= RC(P1) = 8
     // ADC_CLK <= 55.296 MHz
     // DAC_CLK <= 55.296 MHz
     
@@ -369,20 +609,20 @@ void TLV320::tlv320ConfigureClocks_()
         
     // Set NDAC = 2, MDAC = 8. Power on divider.
     // (Page 0, registers 11 and 12)
-    // Program DOSR to 768 (Page 0, registers 13-14)
+    // Program DOSR to 384 (Page 0, registers 13-14)
     uint8_t dacOpts[] = {
         (1 << 7) | 2,
         (1 << 7) | 8,
-        0b11,
-        0
+        384 >> 8,
+        384 & 0xFF
     };
     setConfigurationOptionMultiple_(0, 11, dacOpts, 4);
         
-    // Set NADC = 2, MADC = 48. (Page 0, registers 18 and 19)
+    // Set NADC = 2, MADC = 24. (Page 0, registers 18 and 19)
     // Program AOSR to 128 (Page 0, register 20).
     uint8_t adcOpts[] = {
         2,
-        (1 << 7) | 48,
+        (1 << 7) | 24,
         128
     };
     setConfigurationOptionMultiple_(0, 18, adcOpts, 2);
@@ -443,15 +683,15 @@ void TLV320::tlv320ConfigureProcessingBlocks_()
     };
     setConfigurationOptionMultiple_(0, 60, prb, 2);
     
-    // Set ADC filter coefficients for HPF, center frequency 130 Hz.
-    // All five biquads on both channels are set to this filter to reduce
-    // background hiss in the recorded audio.
+    // Set ADC filter coefficients for HPF, center frequency 130 Hz
+    // (Butterworth, at 16 kHz). All five biquads on both channels are set
+    // to this filter to reduce background hiss in the recorded audio.
     uint8_t adcFilter[] = {
-        0x77, 0x15, 0x39, 0x00,
-        0x88, 0xEA, 0xC7, 0x00,
-        0x77, 0x15, 0x39, 0x00,
-        0x76, 0xC5, 0xA2, 0x00,
-        0x91, 0x36, 0x60, 0x00
+        0x7B, 0x76, 0x54, 0x00,
+        0x84, 0x89, 0xAC, 0x00,
+        0x7B, 0x76, 0x54, 0x00,
+        0x7B, 0x61, 0x92, 0x00,
+        0x88, 0xE9, 0xD2, 0x00
     };
     setConfigurationOptionMultiple_(8, 36, adcFilter, sizeof(adcFilter));
     setConfigurationOptionMultiple_(9, 44, adcFilter, sizeof(adcFilter));
@@ -551,17 +791,20 @@ void TLV320::tlv320ConfigureAGC_()
         // 40dB maximum gain
         0x50, //0b100100,
         
+        // Attack and decay times and debounce are in samples: each scale
+        // factor is one step (twice) more than at 8 kHz, for the same times.
+
         // Attack time = 20ms (25 * 32 clocks, scale 2)
-        0x08,
+        0x09,
         
         // Decay time = 500ms (19 * 512 clocks, scale 2)
-        0x32,
+        0x33,
         
         // Noise debounce = 0ms
         0x00,
         
         // Signal debounce = 2ms
-        0x06,
+        0x07,
     };
     
     // Set AGC configuration for both channels (page 0, register 86 for left, register 94 for right)

@@ -20,9 +20,15 @@
 #include <inttypes.h>
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "DVTask.h"
 
 #define CURRENT_LOG_TAG ("DVTask")
+
+// How long publish() waits for the subscriber list (in 100 ms tries), and
+// post() for room in a full queue.
+#define PUBLISH_LOCK_TRIES (20)
+#define FULL_QUEUE_WAIT_MS (20)
 
 namespace ezdv
 {
@@ -35,7 +41,11 @@ SemaphoreHandle_t DVTask::SubscriberTasksByMessageTypeSemaphore_;
 
 void DVTask::Initialize()
 {
-    SubscriberTasksByMessageTypeSemaphore_ = xSemaphoreCreateBinary();
+    // A mutex rather than a binary semaphore, for priority inheritance:
+    // otherwise a low priority task holding it can be kept from giving it
+    // back by busy higher priority ones (as RADE V2's are), and a task
+    // wanting it times out.
+    SubscriberTasksByMessageTypeSemaphore_ = xSemaphoreCreateMutex();
     assert(SubscriberTasksByMessageTypeSemaphore_ != nullptr);
 }
 
@@ -48,6 +58,10 @@ DVTask::DVTask(const char* taskName, UBaseType_t taskPriority, uint32_t taskStac
     , pinnedCoreId_(pinnedCoreId)
     , taskQueue_(nullptr)
     , taskTick_(taskTick)
+    , stackInPsram_(false)
+    , stack_(nullptr)
+    , tcb_(nullptr)
+    , suspendedTask_(nullptr)
 {
     // Register task start/wake/sleep handlers.
     registerMessageHandler(this, &DVTask::onTaskStart_);
@@ -58,6 +72,10 @@ DVTask::DVTask(const char* taskName, UBaseType_t taskPriority, uint32_t taskStac
 DVTask::~DVTask()
 {
     assert(taskObject_ == nullptr);
+
+    deleteSuspendedTask_();
+    heap_caps_free(stack_);
+    heap_caps_free(tcb_);
 
     while (eventRegistrationMap_.size() > 0)
     {
@@ -162,9 +180,42 @@ void DVTask::startTask_()
     taskQueue_ = xQueueCreate(taskQueueSize_, sizeof(MessageEntry*));
     assert(taskQueue_ != nullptr);
 
+    if (stackInPsram_)
+    {
+        deleteSuspendedTask_();
+        if (stack_ == nullptr)
+        {
+            stack_ = (StackType_t*)heap_caps_malloc(taskStackSize_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            tcb_ = (StaticTask_t*)heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            assert(stack_ != nullptr && tcb_ != nullptr);
+        }
+
+        taskObject_ = 
+            xTaskCreateStaticPinnedToCore((TaskFunction_t)&ThreadEntry_, taskName_, taskStackSize_, this, taskPriority_, stack_, tcb_, pinnedCoreId_);
+        assert(taskObject_ != nullptr);
+        return;
+    }
+
     auto returnValue = 
         xTaskCreatePinnedToCore((TaskFunction_t)&ThreadEntry_, taskName_, taskStackSize_, this, taskPriority_, &taskObject_, pinnedCoreId_);
     assert(returnValue == pdPASS);
+}
+
+// A task with its stack in PSRAM suspends itself instead of deleting itself
+// when it goes to sleep, as FreeRTOS would still be using the stack and
+// control block after the task deleted itself. Delete it from here instead,
+// so the stack can be reused or freed.
+void DVTask::deleteSuspendedTask_()
+{
+    if (suspendedTask_ != nullptr)
+    {
+        while (eTaskGetState(suspendedTask_) != eSuspended)
+        {
+            vTaskDelay(1);
+        }
+        vTaskDelete(suspendedTask_);
+        suspendedTask_ = nullptr;
+    }
 }
 
 void DVTask::onTaskTick_()
@@ -247,12 +298,22 @@ void DVTask::publish(DVTaskMessage* message)
     std::vector<DVTask*> tasksToPostTo;
 
     // Get the list of tasks to post to first so we don't deadlock.
+    // It's only ever held briefly, but a low-priority holder can be kept off
+    // the CPU for a while when the DSP tasks are busy: wait, rather than
+    // reboot. Give up on this one message only if something's really wrong.
     auto rv = xSemaphoreTake(SubscriberTasksByMessageTypeSemaphore_, pdMS_TO_TICKS(100));
+    for (int tries = 1; rv != pdTRUE && tries < PUBLISH_LOCK_TRIES; tries++)
+    {
+        if (tries == 1)
+        {
+            ESP_LOGW(CURRENT_LOG_TAG, "%s is still waiting for the task list to publish", taskName_);
+        }
+        rv = xSemaphoreTake(SubscriberTasksByMessageTypeSemaphore_, pdMS_TO_TICKS(100));
+    }
     if (rv != pdTRUE)
     {
-        ESP_LOGE(CURRENT_LOG_TAG, "Could not get task list in time for %s to publish", taskName_);
-        vTaskDelay(pdMS_TO_TICKS(100)); // flush debug output before crashing
-        assert(rv == pdTRUE);
+        ESP_LOGE(CURRENT_LOG_TAG, "Could not get task list in time for %s to publish, dropping message", taskName_);
+        return;
     }
 
     for (auto& taskPair : SubscriberTasksByMessageType_)
@@ -300,6 +361,10 @@ void DVTask::onTaskSleep_(DVTask* origin, TaskSleepMessage* message)
         singleMessagingLoop_(0);
     }
 
+    if (stackInPsram_)
+    {
+        suspendedTask_ = taskObject_;
+    }
     taskObject_ = nullptr;
 
     vQueueDelete(taskQueue_);
@@ -309,6 +374,10 @@ void DVTask::onTaskSleep_(DVTask* origin, TaskSleepMessage* message)
     publish(&result);
 
     // Remove ourselves from FreeRTOS.
+    if (stackInPsram_)
+    {
+        vTaskSuspend(nullptr);
+    }
     vTaskDelete(nullptr);
 }
 
@@ -316,13 +385,21 @@ void DVTask::postHelper_(MessageEntry* entry)
 {
     if (taskQueue_ && isAwake())
     {
-        auto rv = xQueueSendToBack(taskQueue_, &entry, pdMS_TO_TICKS(100));
+        // Briefly: the sender may be one of the audio tasks.
+        auto rv = xQueueSendToBack(taskQueue_, &entry, pdMS_TO_TICKS(FULL_QUEUE_WAIT_MS));
         if (rv == errQUEUE_FULL)
         {
-            ESP_LOGE(CURRENT_LOG_TAG, "Task %s has a full queue! (maximum: %ld)", taskName_, taskQueueSize_);
-            vTaskDelay(pdMS_TO_TICKS(100));
+            // The task is falling behind (e.g. starved of CPU time). Losing
+            // a message beats rebooting; say so now and then.
+            int dropped = ++droppedMessages_;
+            if (dropped == 1 || dropped % 100 == 0)
+            {
+                ESP_LOGE(CURRENT_LOG_TAG, "Task %s has a full queue (maximum: %ld), %d messages dropped so far",
+                         taskName_, taskQueueSize_, dropped);
+            }
+            char* entryPtr = (char*)entry;
+            delete[] entryPtr;
         }
-        assert(rv != errQUEUE_FULL);
     }
     else
     {
